@@ -130,7 +130,8 @@ OPTIONS:\n\
   --pixelformat <format>     Selects the pixel format to use for the framebuffers.\n\
                              If this is not specified, a good pixel format will\n\
                              be selected automatically.\n\
-                             Available pixel formats: " PIXFMT_LIST(PIXFMT_ARG_NAME
+                             Available pixel formats: " PIXFMT_LIST(
+        PIXFMT_ARG_NAME
     ) "\n\
   --videomode widthxheight\n\
   --videomode widthxheight@hz  Uses an output videomode that satisfies the argument.\n\
@@ -396,7 +397,8 @@ static void *proc_resolver(void *userdata, const char *name) {
     flutterpi = userdata;
     ASSERT_NOT_NULL(flutterpi->gl_renderer);
 
-    return gl_renderer_get_proc_address(flutterpi->gl_renderer, name);
+    fn_ptr_t fn = gl_renderer_get_proc_address(flutterpi->gl_renderer, name);
+    return *((void **) &fn);
 }
 #endif
 
@@ -410,7 +412,8 @@ UNUSED static void *on_get_vulkan_proc_address(void *userdata, FlutterVulkanInst
         name = "vkGetInstanceProcAddr";
     }
 
-    return (void *) vkGetInstanceProcAddr((VkInstance) instance, name);
+    PFN_vkVoidFunction fn = vkGetInstanceProcAddr((VkInstance) instance, name);
+    return *(void **) (&fn);
 #else
     (void) userdata;
     (void) instance;
@@ -548,7 +551,7 @@ UNUSED static void on_frame_request(void *userdata, intptr_t baton) {
     req->flutterpi = flutterpi;
     req->baton = baton;
     req->vblank_ns = get_monotonic_time();
-    req->next_vblank_ns = req->vblank_ns + (1000000000.0 / compositor_get_refresh_rate(flutterpi->compositor));
+    req->next_vblank_ns = req->vblank_ns + (uint64_t) (1000000000.0 / compositor_get_refresh_rate(flutterpi->compositor));
 
     if (flutterpi_runs_platform_tasks_on_current_thread(req->flutterpi)) {
         TRACER_INSTANT(req->flutterpi->tracer, "FlutterEngineOnVsync");
@@ -770,7 +773,7 @@ static int on_execute_flutter_task(void *userdata) {
 
     result = flutterpi->flutter.procs.RunTask(flutterpi->flutter.engine, task);
     if (result != kSuccess) {
-        LOG_ERROR("Error running platform task. FlutterEngineRunTask: %d\n", result);
+        LOG_ERROR("Error running platform task. FlutterEngineRunTask: %u\n", result);
         free(task);
         return EINVAL;
     }
@@ -1042,7 +1045,7 @@ struct gl_renderer *flutterpi_get_gl_renderer(struct flutterpi *flutterpi) {
 }
 
 void flutterpi_set_pointer_kind(struct flutterpi *flutterpi, enum pointer_kind kind) {
-    return compositor_set_cursor(flutterpi->compositor, false, false, true, kind, false, VEC2F(0, 0));
+    compositor_set_cursor(flutterpi->compositor, false, false, true, kind, false, VEC2F(0, 0));
 }
 
 void flutterpi_trace_event_instant(struct flutterpi *flutterpi, const char *name) {
@@ -1168,18 +1171,19 @@ static void unload_flutter_engine_lib(void *handle) {
     dlclose(handle);
 }
 
-static int get_flutter_engine_procs(void *engine_handle, FlutterEngineProcTable *procs_out) {
-    // clang-format off
-    FlutterEngineResult (*get_proc_addresses)(FlutterEngineProcTable *table);
-    // clang-format on
+typedef FlutterEngineResult (*flutter_engine_get_proc_addresses_t)(FlutterEngineProcTable *table);
 
+static int get_flutter_engine_procs(void *engine_handle, FlutterEngineProcTable *procs_out) {
     FlutterEngineResult engine_result;
 
-    get_proc_addresses = dlsym(engine_handle, "FlutterEngineGetProcAddresses");
-    if (get_proc_addresses == NULL) {
+    void *fn = dlsym(engine_handle, "FlutterEngineGetProcAddresses");
+    if (fn == NULL) {
         LOG_ERROR("Could not resolve flutter engine function FlutterEngineGetProcAddresses.\n");
         return EINVAL;
     }
+
+    flutter_engine_get_proc_addresses_t get_proc_addresses;
+    *((void **) &get_proc_addresses) = fn;
 
     procs_out->struct_size = sizeof(FlutterEngineProcTable);
     engine_result = get_proc_addresses(procs_out);
@@ -1453,9 +1457,9 @@ static int flutterpi_run(struct flutterpi *flutterpi) {
     memset(&window_metrics_event, 0, sizeof(window_metrics_event));
 
     window_metrics_event.struct_size = sizeof(FlutterWindowMetricsEvent);
-    window_metrics_event.width = geometry.view_size.x;
-    window_metrics_event.height = geometry.view_size.y;
-    window_metrics_event.pixel_ratio = geometry.device_pixel_ratio;
+    window_metrics_event.width = (size_t) geometry.view_size.x;
+    window_metrics_event.height = (size_t) geometry.view_size.y;
+    window_metrics_event.pixel_ratio = (double) geometry.device_pixel_ratio;
     window_metrics_event.left = 0;
     window_metrics_event.top = 0;
     window_metrics_event.physical_view_inset_top = 0;
@@ -1924,7 +1928,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
                         "%s",
                         usage
                     );
-                    return false;
+                    goto fail;
                 }
                 break;
 
@@ -1938,7 +1942,7 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
                         "%s",
                         usage
                     );
-                    return false;
+                    goto fail;
                 }
 
                 result_out->rotation = rotation;
@@ -1949,13 +1953,13 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
                 ok = parse_vec2i(optarg, &result_out->physical_dimensions);
                 if (!ok) {
                     LOG_ERROR("ERROR: Invalid argument for --dimensions passed.\n");
-                    return false;
+                    goto fail;
                 }
 
                 if (result_out->physical_dimensions.x < 0 || result_out->physical_dimensions.y < 0) {
                     LOG_ERROR("ERROR: Invalid argument for --dimensions passed.\n");
                     result_out->physical_dimensions = VEC2I(0, 0);
-                    return false;
+                    goto fail;
                 }
 
                 result_out->has_physical_dimensions = true;
@@ -1973,12 +1977,13 @@ bool flutterpi_parse_cmdline_args(int argc, char **argv, struct flutterpi_cmdlin
 
                 LOG_ERROR(
                     "ERROR: Invalid argument for --pixelformat passed.\n"
-                    "Valid values are: " PIXFMT_LIST(PIXFMT_ARG_NAME
+                    "Valid values are: " PIXFMT_LIST(
+                        PIXFMT_ARG_NAME
                     ) "\n"
                       "%s",
                     usage
                 );
-                return false;
+                goto fail;
 
 valid_format:
                 break;
@@ -1986,7 +1991,11 @@ valid_format:
             case 'v':;
                 char *vmode_dup = strdup(optarg);
                 if (vmode_dup == NULL) {
-                    return false;
+                    goto fail;
+                }
+
+                if (result_out->desired_videomode != NULL) {
+                    free(result_out->desired_videomode);
                 }
 
                 result_out->desired_videomode = vmode_dup;
@@ -1996,7 +2005,7 @@ valid_format:
                 ok = parse_vec2i(optarg, &result_out->dummy_display_size);
                 if (!ok) {
                     LOG_ERROR("ERROR: Invalid argument for --dummy-display-size passed.\n");
-                    return false;
+                    goto fail;
                 }
 
                 break;
@@ -2004,7 +2013,7 @@ valid_format:
             case 'f':;  // --drm-fd
                 char *drm_fd = strdup(optarg);
                 int fd = atoi(drm_fd);
-                if(fd <= 0){
+                if (fd <= 0) {
                     LOG_ERROR("ERROR: Invalid argument for --drm-fd passed.\n");
                     return false;
                 }
@@ -2015,7 +2024,7 @@ valid_format:
             case 'h': printf("%s", usage); return false;
 
             case '?':
-            case ':': LOG_ERROR("Invalid option specified.\n%s", usage); return false;
+            case ':': LOG_ERROR("Invalid option specified.\n%s", usage); goto fail;
 
             case -1: finished_parsing_options = true; break;
 
@@ -2026,7 +2035,7 @@ valid_format:
     if (optind >= argc) {
         LOG_ERROR("ERROR: Expected asset bundle path after options.\n");
         printf("%s", usage);
-        return false;
+        goto fail;
     }
 
     result_out->bundle_path = strdup(argv[optind]);
@@ -2042,6 +2051,17 @@ valid_format:
     result_out->dummy_display = !!dummy_display_int;
 
     return true;
+
+fail:
+    if (result_out->bundle_path != NULL) {
+        free(result_out->bundle_path);
+    }
+
+    if (result_out->desired_videomode != NULL) {
+        free(result_out->desired_videomode);
+    }
+
+    return false;
 }
 
 static int on_drmdev_open(const char *path, int flags, void **fd_metadata_out, void *userdata) {
@@ -2124,7 +2144,7 @@ static struct drmdev *find_drmdev(struct libseat *libseat) {
     ASSERT_EQUALS(libseat, NULL);
 #endif
 
-    ok = drmGetDevices2(0, devices, sizeof(devices) / sizeof(*devices));
+    ok = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
     if (ok < 0) {
         LOG_ERROR("Could not query DRM device list: %s\n", strerror(-ok));
         return NULL;
@@ -2181,12 +2201,12 @@ fail_free_devices:
     return NULL;
 }
 
-static struct gbm_device *open_rendernode_as_gbm_device() {
+static struct gbm_device *open_rendernode_as_gbm_device(void) {
     struct gbm_device *gbm;
     drmDevicePtr devices[64];
     int ok, n_devices;
 
-    ok = drmGetDevices2(0, devices, sizeof(devices) / sizeof(*devices));
+    ok = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
     if (ok < 0) {
         LOG_ERROR("Could not query DRM device list: %s\n", strerror(-ok));
         return NULL;
@@ -2334,7 +2354,7 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     struct tracer *tracer;
     struct window *window;
     void *engine_handle;
-    char *bundle_path, **engine_argv, *desired_videomode;
+    char **engine_argv, *desired_videomode;
     int ok, engine_argc, wakeup_fd;
 
     fpi = malloc(sizeof *fpi);
@@ -2354,15 +2374,14 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     if (cmd_args.use_vulkan == true) {
         LOG_ERROR("ERROR: --vulkan was specified, but flutter-pi was built without vulkan support.\n");
         printf("%s", usage);
-        return NULL;
+        goto fail_free_cmd_args;
     }
 #endif
 
     runtime_mode = cmd_args.has_runtime_mode ? cmd_args.runtime_mode : FLUTTER_RUNTIME_MODE_DEBUG;
-    bundle_path = cmd_args.bundle_path;
+
     engine_argc = cmd_args.engine_argc;
     engine_argv = cmd_args.engine_argv;
-
 #if defined(HAVE_EGL_GLES2) && defined(HAVE_VULKAN)
     renderer_type = cmd_args.use_vulkan ? kVulkan_RendererType : kOpenGL_RendererType;
 #elif defined(HAVE_EGL_GLES2) && !defined(HAVE_VULKAN)
@@ -2376,15 +2395,12 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
 
     desired_videomode = cmd_args.desired_videomode;
 
-    if (bundle_path == NULL) {
-        LOG_ERROR("ERROR: Bundle path does not exist.\n");
-        goto fail_free_cmd_args;
-    }
-
-    paths = setup_paths(runtime_mode, bundle_path);
+    paths = setup_paths(runtime_mode, cmd_args.bundle_path);
     if (paths == NULL) {
         goto fail_free_cmd_args;
     }
+
+    fpi->flutter.bundle_path = realpath(cmd_args.bundle_path, NULL);
 
     wakeup_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wakeup_fd < 0) {
@@ -2463,11 +2479,10 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
             goto fail_destroy_locales;
         }
     } else {
-        if(cmd_args.has_drm_fd){
+        if (cmd_args.has_drm_fd) {
             /* --drm-fd is passed, we don't want flutter-pi to handle the DRM choice */
             drmdev = drmdev_new_from_interface_fd(cmd_args.drm_fd, NULL, &drmdev_interface, libseat);
-        }
-        else{
+        } else {
             drmdev = find_drmdev(libseat);
         }
         if (drmdev == NULL) {
@@ -2499,7 +2514,6 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         vk_renderer = vk_renderer_new();
         if (vk_renderer == NULL) {
             LOG_ERROR("Couldn't create vulkan renderer.\n");
-            ok = EIO;
             goto fail_unref_scheduler;
         }
 #else
@@ -2511,7 +2525,6 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         gl_renderer = gl_renderer_new_from_gbm_device(tracer, gbm_device, cmd_args.has_pixel_format, cmd_args.pixel_format);
         if (gl_renderer == NULL) {
             LOG_ERROR("Couldn't create EGL/OpenGL renderer.\n");
-            ok = EIO;
             goto fail_unref_scheduler;
         }
 
@@ -2614,8 +2627,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
         fpi,
         &geometry.display_to_view_transform,
         &geometry.view_to_display_transform,
-        geometry.display_size.x,
-        geometry.display_size.y
+        (unsigned int) geometry.display_size.x,
+        (unsigned int) geometry.display_size.y
     );
     if (input == NULL) {
         LOG_ERROR("Couldn't initialize user input. flutter-pi will run without user input.\n");
@@ -2717,6 +2730,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     frame_scheduler_unref(scheduler);
     window_unref(window);
 
+    free(cmd_args.bundle_path);
+
     pthread_mutex_init(&fpi->event_loop_mutex, get_default_mutex_attrs());
     fpi->event_loop_thread = pthread_self();
     fpi->wakeup_event_loop_fd = wakeup_fd;
@@ -2728,7 +2743,6 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     fpi->vk_renderer = vk_renderer;
     fpi->user_input = input;
     fpi->flutter.runtime_mode = runtime_mode;
-    fpi->flutter.bundle_path = realpath(bundle_path, NULL);
     fpi->flutter.engine_argc = engine_argc;
     fpi->flutter.engine_argv = engine_argv;
     fpi->flutter.paths = paths;
@@ -2806,6 +2820,7 @@ fail_free_paths:
 
 fail_free_cmd_args:
     free(cmd_args.bundle_path);
+    free(cmd_args.desired_videomode);
 
 fail_free_fpi:
     free(fpi);
