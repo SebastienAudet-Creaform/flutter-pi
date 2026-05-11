@@ -216,6 +216,66 @@ static const enum connector_type connector_types[] = {
 #endif
 };
 
+static const drmModeModeInfo *get_connector_display_mode(const struct drm_connector *connector) {
+    ASSERT_NOT_NULL(connector);
+
+    if (connector->variable_state.n_modes == 0 || connector->variable_state.modes == NULL) {
+        return NULL;
+    }
+
+    for (uint32_t i = 0; i < connector->variable_state.n_modes; i++) {
+        const drmModeModeInfo *mode = connector->variable_state.modes + i;
+        if (mode->type & DRM_MODE_TYPE_PREFERRED) {
+            return mode;
+        }
+    }
+
+    return connector->variable_state.modes;
+}
+
+static double get_connector_display_device_pixel_ratio(const struct drm_connector *connector, const drmModeModeInfo *mode) {
+    uint32_t width_mm;
+    uint32_t height_mm;
+
+    ASSERT_NOT_NULL(connector);
+    ASSERT_NOT_NULL(mode);
+
+    width_mm = connector->variable_state.width_mm;
+    height_mm = connector->variable_state.height_mm;
+
+    if (width_mm == 0 || height_mm == 0) {
+        if (connector->type == DRM_CONNECTOR_TYPE_DSI) {
+            width_mm = 155;
+            height_mm = 86;
+        } else {
+            return 1.0;
+        }
+    } else if (width_mm % 10 == 0 && height_mm % 10 == 0) {
+        return 1.0;
+    }
+
+    return (10.0 * mode->hdisplay) / (width_mm * 38.0);
+}
+
+static bool populate_display_from_connector(const struct drm_connector *connector, int64_t fl_display_id, struct display *out) {
+    const drmModeModeInfo *mode;
+
+    ASSERT_NOT_NULL(connector);
+    ASSERT_NOT_NULL(out);
+
+    mode = get_connector_display_mode(connector);
+    if (mode == NULL) {
+        return false;
+    }
+
+    out->fl_display_id = fl_display_id;
+    out->refresh_rate = mode_get_vrefresh(mode);
+    out->size = VEC2I(mode->hdisplay, mode->vdisplay);
+    out->physical_size = VEC2I(connector->variable_state.width_mm, connector->variable_state.height_mm);
+    out->device_pixel_ratio = get_connector_display_device_pixel_ratio(connector, mode);
+    return true;
+}
+
 bool connector_init(const struct drm_connector *connector, int64_t fl_display_id, struct connector *out) {
     // We unfortunately can't use drmModeGetConnectorTypeName yet
     // because it's too new.
@@ -236,14 +296,7 @@ bool connector_init(const struct drm_connector *connector, int64_t fl_display_id
     out->type_name = type_name;
 
     if (connector->variable_state.connection_state == DRM_CONNSTATE_CONNECTED) {
-        out->has_display = true;
-
-        out->display.fl_display_id = fl_display_id;
-        out->display.refresh_rate = 60.0;
-        out->display.size = VEC2I(0, 0);
-        out->display.device_pixel_ratio = 1.0;
-
-        out->display.physical_size = VEC2I(connector->variable_state.width_mm, connector->variable_state.height_mm);
+        out->has_display = populate_display_from_connector(connector, fl_display_id, &out->display);
     } else {
         out->has_display = false;
     }
@@ -269,7 +322,7 @@ struct display_setup *display_setup_new(struct drm_resources *resources, khash_t
             continue;
         }
 
-        khiter_t entry = kh_get(connector_display_ids, connectors, resources->connectors[s->n_connectors].id);
+        khiter_t entry = kh_get(connector_display_ids, connectors, resources->connectors[i].id);
         if (entry == kh_end(connectors)) {
             continue;
         }
@@ -395,6 +448,7 @@ struct compositor {
     struct fl_pointer_event_interface pointer_event_interface;
 
     kvec_t(int64_t) view_layout;
+    kvec_t(struct window *) mirror_windows;
 
     struct {
         bool enabled;
@@ -430,7 +484,16 @@ static int update_flutter_displays(struct compositor *c) {
     size_t n_displays = 0;
     drm_resources_for_each_connector(c->resources, connector) {
         if (connector->variable_state.connection_state == DRM_CONNSTATE_CONNECTED) {
+            const drmModeModeInfo *mode = get_connector_display_mode(connector);
             int64_t id;
+
+            if (mode == NULL) {
+                khiter_t entry = kh_get(connector_display_ids, c->connectors, connector->id);
+                if (entry != kh_end(c->connectors)) {
+                    kh_del(connector_display_ids, c->connectors, entry);
+                }
+                continue;
+            }
 
             khiter_t entry = kh_put(connector_display_ids, c->connectors, connector->id, &bucket_status);
             if (bucket_status == -1) {
@@ -450,13 +513,11 @@ static int update_flutter_displays(struct compositor *c) {
 
                 displays[n_displays].struct_size = sizeof(FlutterEngineDisplay);
                 displays[n_displays].display_id = id;
-                displays[n_displays].single_display = n_displays == 1;
-
-                /// TODO: Calculate these
-                displays[n_displays].refresh_rate = 0.0;
-                displays[n_displays].width = 0;
-                displays[n_displays].height = 0;
-                displays[n_displays].device_pixel_ratio = 0.0;
+                displays[n_displays].single_display = false;
+                displays[n_displays].refresh_rate = mode_get_vrefresh(mode);
+                displays[n_displays].width = mode->hdisplay;
+                displays[n_displays].height = mode->vdisplay;
+                displays[n_displays].device_pixel_ratio = get_connector_display_device_pixel_ratio(connector, mode);
                 n_displays++;
             }
         } else {
@@ -470,6 +531,15 @@ static int update_flutter_displays(struct compositor *c) {
 
     /// TODO: Remove display entries for removed connectors.
     if (displays != NULL) {
+        if (n_displays == 0) {
+            c->is_startup = false;
+            return 0;
+        }
+
+        for (size_t i = 0; i < n_displays; i++) {
+            displays[i].single_display = n_displays == 1;
+        }
+
         FlutterEngineResult engine_result = c->display_interface.notify_display_update(
             c->display_interface.engine,
             kFlutterEngineDisplaysUpdateTypeStartup,
@@ -490,7 +560,34 @@ static int update_flutter_displays(struct compositor *c) {
     return 0;
 }
 
+static int64_t get_default_display_id(struct compositor *compositor) {
+    ASSERT_NOT_NULL(compositor);
+
+    if (compositor->resources == NULL) {
+        return 0;
+    }
+
+    drm_resources_for_each_connector(compositor->resources, connector) {
+        khiter_t entry;
+
+        if (connector->variable_state.connection_state != DRM_CONNSTATE_CONNECTED) {
+            continue;
+        }
+
+        entry = kh_get(connector_display_ids, compositor->connectors, connector->id);
+        if (entry != kh_end(compositor->connectors)) {
+            return kh_value(compositor->connectors, entry);
+        }
+    }
+
+    return 0;
+}
+
 static void send_window_metrics_events(struct compositor *compositor) {
+    int64_t default_display_id;
+
+    default_display_id = get_default_display_id(compositor);
+
     int64_t view_id;
     struct window *window;
     kh_foreach(compositor->views, view_id, window, {
@@ -511,7 +608,7 @@ static void send_window_metrics_events(struct compositor *compositor) {
         event.physical_view_inset_right = 0;
         event.physical_view_inset_bottom = 0;
         event.physical_view_inset_left = 0;
-        event.display_id = 0;
+        event.display_id = default_display_id;
         event.view_id = view_id;
 
         FlutterEngineResult engine_result =
@@ -610,6 +707,7 @@ MUST_CHECK struct compositor *compositor_new_multiview(
     c->tracer = tracer_ref(tracer);
 
     kv_init(c->view_layout);
+    kv_init(c->mirror_windows);
     c->cursor.enabled = false;
     c->cursor.pos_view = VEC2F(0, 0);
     c->cursor.fl_view_id = -1;
@@ -689,6 +787,11 @@ void compositor_destroy(struct compositor *compositor) {
     kh_foreach_value(compositor->views, window, window_unref(window););
 
     kh_destroy(view, compositor->views);
+
+    for (size_t i = 0; i < kv_size(compositor->mirror_windows); i++) {
+        window_unref(kv_A(compositor->mirror_windows, i));
+    }
+    kv_destroy(compositor->mirror_windows);
 
     struct surface *surface;
     kh_foreach_value(compositor->platform_views, surface, surface_unref(surface);)
@@ -824,6 +927,7 @@ static int
 compositor_push_composition(struct compositor *compositor, bool has_view_id, int64_t view_id, struct fl_layer_composition *composition) {
     struct window *window;
     int bucket_status;
+    bool should_mirror;
 
     if (has_view_id) {
         window = compositor_get_view_by_id(compositor, view_id);
@@ -839,7 +943,36 @@ compositor_push_composition(struct compositor *compositor, bool has_view_id, int
     bucket_status = window_push_composition(window, composition);
     TRACER_END(compositor->tracer, "window_push_composition");
 
+    should_mirror = window == compositor->implicit_view_fallback;
+
     window_unref(window);
+
+    if (should_mirror) {
+        size_t n_mirror_windows;
+        struct window **mirror_windows = NULL;
+
+        compositor_lock(compositor);
+        n_mirror_windows = kv_size(compositor->mirror_windows);
+        if (n_mirror_windows > 0) {
+            mirror_windows = alloca(sizeof(*mirror_windows) * n_mirror_windows);
+            for (size_t i = 0; i < n_mirror_windows; i++) {
+                mirror_windows[i] = window_ref(kv_A(compositor->mirror_windows, i));
+            }
+        }
+        compositor_unlock(compositor);
+
+        for (size_t i = 0; i < n_mirror_windows; i++) {
+            TRACER_BEGIN(compositor->tracer, "window_push_composition");
+            int mirror_status = window_push_composition(mirror_windows[i], composition);
+            TRACER_END(compositor->tracer, "window_push_composition");
+
+            if (mirror_status != 0) {
+                LOG_ERROR("Couldn't push mirrored composition to output %zu. window_push_composition: %s\n", i, strerror(mirror_status));
+            }
+
+            window_unref(mirror_windows[i]);
+        }
+    }
 
     return bucket_status;
 }
@@ -1212,6 +1345,17 @@ int64_t compositor_add_view(struct compositor *compositor, struct window *window
     return view_id;
 }
 
+int compositor_add_mirror_window(struct compositor *compositor, struct window *window) {
+    ASSERT_NOT_NULL(compositor);
+    ASSERT_NOT_NULL(window);
+
+    compositor_lock(compositor);
+    kv_push(compositor->mirror_windows, window_ref(window));
+    compositor_unlock(compositor);
+
+    return 0;
+}
+
 void compositor_remove_view(struct compositor *compositor, int64_t view_id) {
     ASSERT_NOT_NULL(compositor);
     ASSERT(view_id != 0);
@@ -1276,10 +1420,16 @@ static int64_t determine_window_for_input_device(struct compositor *compositor, 
 }
 
 static int64_t get_view_id_for_input_device(struct compositor *compositor, struct user_input_device *device) {
-    (void) compositor;
-
     int64_t *view_id = user_input_device_get_primary_listener_userdata(device);
-    return view_id == NULL ? -1 : *view_id;
+    if (view_id != NULL) {
+        return *view_id;
+    }
+
+    compositor_lock(compositor);
+    int64_t fallback_view_id = kv_size(compositor->view_layout) == 1 ? kv_A(compositor->view_layout, 0) : -1;
+    compositor_unlock(compositor);
+
+    return fallback_view_id;
 }
 
 UNUSED static struct window *get_window_for_input_device(struct compositor *compositor, struct user_input_device *device) {
@@ -1314,6 +1464,27 @@ static void emit_fl_event(struct fl_event_buffer *buffer, const FlutterPointerEv
     }
 
     buffer->events[buffer->n_events++] = event;
+}
+
+static bool get_pointer_pos_for_view(
+    struct compositor *compositor,
+    int64_t view_id,
+    struct vec2f fallback_pos,
+    struct vec2f *pos_view_out
+) {
+    ASSERT_NOT_NULL(compositor);
+    ASSERT_NOT_NULL(pos_view_out);
+
+    mutex_lock(&compositor->mutex);
+    if (compositor->cursor.enabled && compositor->cursor.fl_view_id == view_id) {
+        *pos_view_out = compositor->cursor.pos_view;
+        mutex_unlock(&compositor->mutex);
+        return true;
+    }
+    mutex_unlock(&compositor->mutex);
+
+    *pos_view_out = fallback_pos;
+    return true;
 }
 
 static FlutterPointerEvent make_fl_pointer_add_event(
@@ -1439,6 +1610,45 @@ UNUSED static FlutterPointerEvent make_fl_mouse_scroll_event(
     return event;
 }
 
+static bool slot_type_to_fl_device_kind(enum user_input_slot_type slot_type, FlutterPointerDeviceKind *device_kind_out) {
+    ASSERT_NOT_NULL(device_kind_out);
+
+    switch (slot_type) {
+        case USER_INPUT_SLOT_POINTER:
+            *device_kind_out = kFlutterPointerDeviceKindMouse;
+            return true;
+        case USER_INPUT_SLOT_TOUCH:
+            *device_kind_out = kFlutterPointerDeviceKindTouch;
+            return true;
+        case USER_INPUT_SLOT_TABLET_TOOL:
+            *device_kind_out = kFlutterPointerDeviceKindStylus;
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool transform_view_position_from_ndc(
+    struct compositor *compositor,
+    int64_t view_id,
+    struct vec2f position_ndc,
+    struct vec2f *position_view_out
+) {
+    struct window *window;
+
+    ASSERT_NOT_NULL(compositor);
+    ASSERT_NOT_NULL(position_view_out);
+
+    window = compositor_get_view_by_id(compositor, view_id);
+    if (window == NULL) {
+        return false;
+    }
+
+    *position_view_out = window_transform_ndc_to_view(window, position_ndc);
+    window_unref(window);
+    return true;
+}
+
 static void on_device_added(struct compositor *compositor, struct user_input_device *device) {
     int64_t view_id = determine_window_for_input_device(compositor, device);
     if (view_id == -1) {
@@ -1467,41 +1677,31 @@ static void on_device_removed(struct compositor *compositor, struct user_input_d
 }
 
 static void on_slot_added(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
+    FlutterPointerDeviceKind device_kind;
     int64_t view_id = get_view_id_for_input_device(compositor, event->device);
     if (view_id == -1) {
         return;
     }
 
-    FlutterPointerEvent fl_event;
-    memset(&fl_event, 0, sizeof fl_event);
+    if (!slot_type_to_fl_device_kind(event->slot_type, &device_kind)) {
+        return;
+    }
 
-    fl_event.struct_size = sizeof(FlutterPointerEvent);
-    fl_event.timestamp = event->timestamp;
-    fl_event.phase = kAdd;
-    /// TODO: Implement
-    UNIMPLEMENTED();
-    fl_event.view_id = view_id;
-
-    emit_fl_event(buffer, fl_event);
+    emit_fl_event(buffer, make_fl_pointer_add_event(event->timestamp, VEC2F(0, 0), event->global_slot_id, device_kind, view_id));
 }
 
 static void on_slot_removed(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
+    FlutterPointerDeviceKind device_kind;
     int64_t view_id = get_view_id_for_input_device(compositor, event->device);
     if (view_id == -1) {
         return;
     }
 
-    FlutterPointerEvent fl_event;
-    memset(&fl_event, 0, sizeof fl_event);
+    if (!slot_type_to_fl_device_kind(event->slot_type, &device_kind)) {
+        return;
+    }
 
-    fl_event.struct_size = sizeof(FlutterPointerEvent);
-    fl_event.timestamp = event->timestamp;
-    fl_event.phase = kRemove;
-    /// TODO: Implement
-    UNIMPLEMENTED();
-    fl_event.view_id = view_id;
-
-    emit_fl_event(buffer, fl_event);
+    emit_fl_event(buffer, make_fl_pointer_remove_event(event->timestamp, VEC2F(0, 0), event->global_slot_id, device_kind, view_id));
 }
 
 static void on_absolute_pointer_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
@@ -1558,6 +1758,18 @@ static void on_absolute_pointer_event(struct compositor *compositor, struct fl_e
     compositor->cursor.pos_view = pos_view;
 
     mutex_unlock(&compositor->mutex);
+
+    emit_fl_event(
+        buffer,
+        make_fl_mouse_event(
+            event->pointer.buttons & kFlutterPointerButtonMousePrimary ? kMove : kHover,
+            event->timestamp,
+            pos_view,
+            event->global_slot_id,
+            event->pointer.buttons,
+            view_id
+        )
+    );
 }
 
 static void move_cursor_to_view(
@@ -1571,9 +1783,11 @@ static void move_cursor_to_view(
 ) {
     if (compositor->cursor.enabled) {
         if (compositor->cursor.fl_view_id != new_view) {
+            struct window *old_window = compositor->cursor.window;
+
             window_set_cursor(
                 // clang-format off
-                compositor->cursor.window,
+                old_window,
                 true, false,
                 false, 0,
                 false, VEC2I(0, 0)
@@ -1598,10 +1812,10 @@ static void move_cursor_to_view(
 
             window_set_cursor(
                 // clang-format off
-                compositor->cursor.window,
+                new_window,
                 true, true,
                 false, 0,
-                false, vec2f_round_to_integer(new_pos)
+                true, vec2f_round_to_integer(new_pos)
                 // clang-format on
             );
         }
@@ -1731,19 +1945,67 @@ on_relative_pointer_event_locked(struct compositor *compositor, struct fl_event_
 }
 
 static void on_pointer_scroll_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
-    (void) compositor;
-    (void) buffer;
-    (void) event;
-    /// TODO: Implement
-    UNIMPLEMENTED();
+    struct vec2f pos_view;
+    int64_t view_id = get_view_id_for_input_device(compositor, event->device);
+    if (view_id == -1) {
+        return;
+    }
+
+    if (!get_pointer_pos_for_view(compositor, view_id, VEC2F(0, 0), &pos_view)) {
+        return;
+    }
+
+    emit_fl_event(
+        buffer,
+        make_fl_mouse_scroll_event(
+            event->pointer.buttons & kFlutterPointerButtonMousePrimary ? kMove : kHover,
+            event->timestamp,
+            pos_view,
+            event->global_slot_id,
+            event->pointer.scroll_delta,
+            event->pointer.buttons,
+            view_id
+        )
+    );
 }
 
 static void on_pointer_button_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
-    (void) compositor;
-    (void) buffer;
-    (void) event;
-    /// TODO: Implement
-    UNIMPLEMENTED();
+    struct vec2f pos_view;
+    int64_t view_id = get_view_id_for_input_device(compositor, event->device);
+    if (view_id == -1) {
+        return;
+    }
+
+    if (!get_pointer_pos_for_view(compositor, view_id, VEC2F(0, 0), &pos_view)) {
+        return;
+    }
+
+    if (event->pointer.changed_buttons & kFlutterPointerButtonMousePrimary) {
+        emit_fl_event(
+            buffer,
+            make_fl_mouse_event(
+                event->pointer.buttons & kFlutterPointerButtonMousePrimary ? kDown : kUp,
+                event->timestamp,
+                pos_view,
+                event->global_slot_id,
+                event->pointer.buttons,
+                view_id
+            )
+        );
+        return;
+    }
+
+    emit_fl_event(
+        buffer,
+        make_fl_mouse_event(
+            event->pointer.buttons & kFlutterPointerButtonMousePrimary ? kMove : kHover,
+            event->timestamp,
+            pos_view,
+            event->global_slot_id,
+            event->pointer.buttons,
+            view_id
+        )
+    );
 }
 
 static void on_pointer_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
@@ -1759,8 +2021,13 @@ static void on_pointer_event(struct compositor *compositor, struct fl_event_buff
 }
 
 static void on_touch_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
+    struct vec2f pos_view;
     int64_t view_id = get_view_id_for_input_device(compositor, event->device);
     if (view_id == -1) {
+        return;
+    }
+
+    if (!transform_view_position_from_ndc(compositor, view_id, event->touch.position_ndc, &pos_view)) {
         return;
     }
 
@@ -1769,6 +2036,11 @@ static void on_touch_event(struct compositor *compositor, struct fl_event_buffer
 
     fl_event.struct_size = sizeof(FlutterPointerEvent);
     fl_event.timestamp = event->timestamp;
+    fl_event.x = pos_view.x;
+    fl_event.y = pos_view.y;
+    fl_event.device = event->global_slot_id;
+    fl_event.signal_kind = kFlutterPointerSignalKindNone;
+    fl_event.device_kind = kFlutterPointerDeviceKindTouch;
     if (event->touch.down_changed) {
         if (event->touch.down) {
             fl_event.phase = kDown;
@@ -1780,12 +2052,19 @@ static void on_touch_event(struct compositor *compositor, struct fl_event_buffer
         fl_event.phase = kMove;
     }
 
+    fl_event.view_id = view_id;
+
     emit_fl_event(buffer, fl_event);
 }
 
 static void on_tablet_tool_event(struct compositor *compositor, struct fl_event_buffer *buffer, const struct user_input_event *event) {
+    struct vec2f pos_view;
     int64_t view_id = get_view_id_for_input_device(compositor, event->device);
     if (view_id == -1) {
+        return;
+    }
+
+    if (!transform_view_position_from_ndc(compositor, view_id, event->tablet.position_ndc, &pos_view)) {
         return;
     }
 
@@ -1795,9 +2074,11 @@ static void on_tablet_tool_event(struct compositor *compositor, struct fl_event_
     fl_event.struct_size = sizeof(FlutterPointerEvent);
     fl_event.timestamp = event->timestamp;
     fl_event.phase = kMove;
-    fl_event.x = event->tablet.position_ndc.x;
-    fl_event.y = event->tablet.position_ndc.y;
-    fl_event.device = kFlutterPointerDeviceKindStylus;
+    fl_event.x = pos_view.x;
+    fl_event.y = pos_view.y;
+    fl_event.device = event->global_slot_id;
+    fl_event.signal_kind = kFlutterPointerSignalKindNone;
+    fl_event.device_kind = kFlutterPointerDeviceKindStylus;
     fl_event.view_id = view_id;
 
     emit_fl_event(buffer, fl_event);

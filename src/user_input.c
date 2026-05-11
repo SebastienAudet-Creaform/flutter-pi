@@ -63,6 +63,8 @@ struct input_device_data {
      *  
      */
     struct vec2f *positions;
+    bool *touch_slots_down;
+    int n_touch_slots;
 
     int64_t touch_slot_id_offset;
     int64_t stylus_slot_id;
@@ -164,7 +166,7 @@ make_slot_removed_event(struct libinput_device *device, uint64_t timestamp, int6
     struct user_input_event event;
     memset(&event, 0, sizeof(event));
 
-    event.type = USER_INPUT_SLOT_ADDED;
+    event.type = USER_INPUT_SLOT_REMOVED;
     event.timestamp = timestamp;
     event.device = libinput_dev_to_user_input_dev(device);
     event.global_slot_id = slot_id;
@@ -644,6 +646,8 @@ static int on_device_added(struct user_input *input, struct libinput_event *even
     data->has_emitted_pointer_events = false;
     data->tip = false;
     data->positions = NULL;
+    data->touch_slots_down = NULL;
+    data->n_touch_slots = 0;
     data->primary_listener_userdata = NULL;
 
     libinput_device_set_user_data(device, data);
@@ -664,22 +668,27 @@ static int on_device_added(struct user_input *input, struct libinput_event *even
             LOG_ERROR("Could not query input device multitouch slot count.\n");
             goto fail_free_data;
         } else if (n_slots == 0) {
-            LOG_ERROR("Input devive has unknown number of multitouch slots.\n");
-            goto fail_free_data;
+            LOG_DEBUG("Input device has unknown multitouch slot count, assuming a single touch slot.\n");
+            n_slots = 1;
         }
 
         data->touch_slot_id_offset = input->next_slot_id;
+        data->n_touch_slots = n_slots;
 
         for (int i = 0; i < n_slots; i++) {
             emit_event(input, make_slot_added_event(device, timestamp, input->next_slot_id++, USER_INPUT_SLOT_TOUCH));
         }
 
-        positions = malloc(n_slots * sizeof(struct vec2f));
-        if (positions == NULL) {
+        positions = calloc(n_slots, sizeof(struct vec2f));
+        bool *touch_slots_down = calloc(n_slots, sizeof(*touch_slots_down));
+        if (positions == NULL || touch_slots_down == NULL) {
+            free(positions);
+            free(touch_slots_down);
             goto fail_free_data;
         }
 
         data->positions = positions;
+        data->touch_slots_down = touch_slots_down;
     }
 
     if (libinput_device_has_capability(device, LIBINPUT_DEVICE_CAP_KEYBOARD)) {
@@ -716,6 +725,10 @@ static void cleanup_device_data(struct input_device_data *data) {
 
     if (data->positions != NULL) {
         free(data->positions);
+    }
+
+    if (data->touch_slots_down != NULL) {
+        free(data->touch_slots_down);
     }
 
     free(data);
@@ -756,7 +769,7 @@ static int on_device_removed(struct user_input *input, struct libinput_event *ev
     if (libinput_device_has_capability(device, LIBINPUT_DEVICE_CAP_TOUCH)) {
         // add all touch slots as individual touch devices to flutter
         if (emit_flutter_events) {
-            for (int i = 0; i < libinput_device_touch_get_touch_count(device); i++) {
+            for (int i = 0; i < data->n_touch_slots; i++) {
                 emit_event(input, make_slot_removed_event(device, timestamp, data->touch_slot_id_offset + i, USER_INPUT_SLOT_TOUCH));
             }
         }
@@ -969,7 +982,7 @@ static int on_mouse_button_event(struct user_input *input, struct libinput_event
     }
 
     // find out the flutter mouse button for this event
-    if (evdev_code == BTN_LEFT) {
+    if (evdev_code == BTN_LEFT || evdev_code == BTN_TOUCH) {
         flutter_button = kFlutterPointerButtonMousePrimary;
     } else if (evdev_code == BTN_RIGHT) {
         flutter_button = kFlutterPointerButtonMouseSecondary;
@@ -1076,13 +1089,23 @@ static int on_touch_down(struct user_input *input, struct libinput_event *event)
         slot = 0;
     }
 
+    if (slot < 0 || slot >= data->n_touch_slots) {
+        LOG_ERROR("Ignoring touch down with invalid slot %d.\n", slot);
+        return 0;
+    }
+
     device_id = data->touch_slot_id_offset + slot;
 
     // transform the display coordinates to view (flutter) coordinates
     struct vec2f pos_ndc =
         VEC2F(libinput_event_touch_get_x_transformed(touch_event, 1.0), libinput_event_touch_get_y_transformed(touch_event, 1.0));
 
-    emit_event(input, make_touch_down_event(device, timestamp, device_id, pos_ndc));
+    if (data->touch_slots_down[slot]) {
+        emit_event(input, make_touch_move_event(device, timestamp, device_id, pos_ndc));
+    } else {
+        emit_event(input, make_touch_down_event(device, timestamp, device_id, pos_ndc));
+        data->touch_slots_down[slot] = true;
+    }
 
     // alter our device state
     data->positions[slot] = pos_ndc;
@@ -1113,9 +1136,20 @@ static int on_touch_up(struct user_input *input, struct libinput_event *event) {
         slot = 0;
     }
 
+    if (slot < 0 || slot >= data->n_touch_slots) {
+        LOG_ERROR("Ignoring touch up with invalid slot %d.\n", slot);
+        return 0;
+    }
+
     device_id = data->touch_slot_id_offset + slot;
 
+    if (!data->touch_slots_down[slot]) {
+        return 0;
+    }
+
     emit_event(input, make_touch_up_event(device, timestamp, device_id, data->positions[slot]));
+    data->touch_slots_down[slot] = false;
+    data->timestamp = timestamp;
 
     return 0;
 }
@@ -1142,6 +1176,11 @@ static int on_touch_motion(struct user_input *input, struct libinput_event *even
         slot = 0;
     }
 
+    if (slot < 0 || slot >= data->n_touch_slots) {
+        LOG_ERROR("Ignoring touch motion with invalid slot %d.\n", slot);
+        return 0;
+    }
+
     device_id = data->touch_slot_id_offset + slot;
 
     // transform the display coordinates to view (flutter) coordinates
@@ -1149,7 +1188,12 @@ static int on_touch_motion(struct user_input *input, struct libinput_event *even
         VEC2F(libinput_event_touch_get_x_transformed(touch_event, 1.0), libinput_event_touch_get_y_transformed(touch_event, 1.0));
 
     // emit the flutter pointer event
-    emit_event(input, make_touch_move_event(device, timestamp, device_id, pos_ndc));
+    if (data->touch_slots_down[slot]) {
+        emit_event(input, make_touch_move_event(device, timestamp, device_id, pos_ndc));
+    } else {
+        emit_event(input, make_touch_down_event(device, timestamp, device_id, pos_ndc));
+        data->touch_slots_down[slot] = true;
+    }
 
     // alter our device state
     data->positions[slot] = pos_ndc;

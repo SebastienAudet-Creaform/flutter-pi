@@ -907,20 +907,25 @@ static int commit_atomic_common(
             return ENOMEM;
         }
 
+        struct pageflip_callbacks *cbs = &kh_value(drmdev->pageflip_callbacks, cbs_it);
+
+        // If the entry didn't exist, clear it before the commit attempt so a
+        // failed commit does not leave uninitialized callback state behind.
+        if (bucket_status != 0) {
+            memset(cbs, 0, sizeof *cbs);
+        }
+
         ok = drmModeAtomicCommit(drmdev->fd, req, flags, pageflip_event ? drmdev_ref(drmdev) : NULL);
         if (ok != 0) {
             mutex_unlock(&drmdev->mutex);
 
             ok = -errno;
-            LOG_ERROR("Could not commit atomic request. drmModeAtomicCommit: %s\n", strerror(-ok));
+            if (ok == -EBUSY) {
+                LOG_DEBUG("Atomic request is still busy, dropping this frame. drmModeAtomicCommit: %s\n", strerror(-ok));
+            } else {
+                LOG_ERROR("Could not commit atomic request. drmModeAtomicCommit: %s\n", strerror(-ok));
+            }
             return ok;
-        }
-
-        struct pageflip_callbacks *cbs = &kh_value(drmdev->pageflip_callbacks, cbs_it);
-
-        // If the entry didn't exist, we clear the memory.
-        if (bucket_status != 0) {
-            memset(cbs, 0, sizeof *cbs);
         }
 
         cbs->callbacks[cbs->index].scanout_callback = on_scanout;
@@ -933,7 +938,11 @@ static int commit_atomic_common(
         ok = drmModeAtomicCommit(drmdev->fd, req, flags, pageflip_event ? drmdev_ref(drmdev) : NULL);
         if (ok != 0) {
             ok = -errno;
-            LOG_ERROR("Could not commit atomic request. drmModeAtomicCommit: %s\n", strerror(-ok));
+            if (ok == -EBUSY) {
+                LOG_DEBUG("Atomic request is still busy, dropping this frame. drmModeAtomicCommit: %s\n", strerror(-ok));
+            } else {
+                LOG_ERROR("Could not commit atomic request. drmModeAtomicCommit: %s\n", strerror(-ok));
+            }
             return ok;
         }
     }
