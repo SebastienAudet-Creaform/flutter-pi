@@ -800,7 +800,7 @@ static int kms_req_commit_common(
         }
 
         if (ok != 0) {
-            ok = errno;
+            ok = ok < 0 ? -ok : ok;
             goto fail_unref_builder;
         }
     } else {

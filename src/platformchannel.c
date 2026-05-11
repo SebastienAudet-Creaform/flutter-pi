@@ -1174,12 +1174,9 @@ int platch_encode(struct platch_obj *object, uint8_t **buffer_out, size_t *size_
         }
         case kJSONMessageCodec: {
             size_t size = platch_calc_value_size_json(&(object->json_value));
-            size += 1;  // JSONMsgCodec uses sprintf, which null-terminates strings,
-                // so lets allocate one more byte for the last null-terminator.
-                // this is decremented again in the second switch-case, so flutter
-                // doesn't complain about a malformed message.
+            size_t buffer_size = size + 1;  // Keep room for the terminating NUL written by sprintf.
 
-            uint8_t *buffer = malloc(size);
+            uint8_t *buffer = malloc(buffer_size);
             if (buffer == NULL) {
                 return ENOMEM;
             }

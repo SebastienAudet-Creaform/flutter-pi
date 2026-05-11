@@ -201,6 +201,20 @@ int window_init(
     assert(has_orientation && has_rotation);
 
     fill_view_matrices(rotation, width, height, &window->display_to_view_transform, &window->view_to_display_transform);
+    window->ndc_to_view_transform = multiply_mat3f(
+        window->display_to_view_transform,
+        (struct mat3f){
+            .scaleX = width,
+            .skewX = 0,
+            .transX = 0,
+            .skewY = 0,
+            .scaleY = height,
+            .transY = 0,
+            .pers0 = 0,
+            .pers1 = 0,
+            .pers2 = 1,
+        }
+    );
 
     pthread_mutex_init(&window->lock, NULL);
     window->n_refs = REFCOUNT_INIT_1;

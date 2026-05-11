@@ -186,21 +186,32 @@ static int select_mode(
     struct drm_encoder **encoder_out,
     struct drm_crtc **crtc_out,
     drmModeModeInfo **mode_out,
+    uint32_t target_connector_id,
     const char *desired_videomode
 ) {
     int ok;
 
-    // find any connected connector
+    // find the requested connector, or any connected connector.
     struct drm_connector *connector = NULL;
     drm_resources_for_each_connector(resources, connector_it) {
-        if (connector_it->variable_state.connection_state == DRM_CONNSTATE_CONNECTED) {
+        if (connector_it->variable_state.connection_state != DRM_CONNSTATE_CONNECTED) {
+            continue;
+        }
+
+        if (target_connector_id != 0 && connector_it->id != target_connector_id) {
+            continue;
+        }
+
             connector = connector_it;
             break;
-        }
     }
 
     if (connector == NULL) {
-        LOG_ERROR("Could not find a connected connector!\n");
+        if (target_connector_id != 0) {
+            LOG_ERROR("Could not find connected connector %" PRIu32 "!\n", target_connector_id);
+        } else {
+            LOG_ERROR("Could not find a connected connector!\n");
+        }
         return EINVAL;
     }
 
@@ -351,7 +362,7 @@ struct kms_window {
     bool cursor_works;
 };
 
-MUST_CHECK struct window *kms_window_new(
+MUST_CHECK struct window *kms_window_new_for_connector(
     // clang-format off
     struct tracer *tracer,
     struct frame_scheduler *scheduler,
@@ -364,6 +375,7 @@ MUST_CHECK struct window *kms_window_new(
     bool has_forced_pixel_format, enum pixfmt forced_pixel_format,
     struct drmdev *drmdev,
     struct drm_resources *resources,
+    uint32_t connector_id,
     const char *desired_videomode
     // clang-format on
 ) {
@@ -382,7 +394,7 @@ MUST_CHECK struct window *kms_window_new(
         return NULL;
     }
 
-    ok = select_mode(resources, &selected_connector, &selected_encoder, &selected_crtc, &selected_mode, desired_videomode);
+    ok = select_mode(resources, &selected_connector, &selected_encoder, &selected_crtc, &selected_mode, connector_id, desired_videomode);
     if (ok != 0) {
         goto fail_free_window;
     }
@@ -459,6 +471,44 @@ MUST_CHECK struct window *kms_window_new(
 fail_free_window:
     free(window);
     return NULL;
+}
+
+MUST_CHECK struct window *kms_window_new(
+    // clang-format off
+    struct tracer *tracer,
+    struct frame_scheduler *scheduler,
+    enum renderer_type renderer_type,
+    struct gl_renderer *gl_renderer,
+    struct vk_renderer *vk_renderer,
+    bool has_rotation, drm_plane_transform_t rotation,
+    bool has_orientation, enum device_orientation orientation,
+    bool has_explicit_dimensions, int width_mm, int height_mm,
+    bool has_forced_pixel_format, enum pixfmt forced_pixel_format,
+    struct drmdev *drmdev,
+    struct drm_resources *resources,
+    const char *desired_videomode
+    // clang-format on
+) {
+    return kms_window_new_for_connector(
+        tracer,
+        scheduler,
+        renderer_type,
+        gl_renderer,
+        vk_renderer,
+        has_rotation,
+        rotation,
+        has_orientation,
+        orientation,
+        has_explicit_dimensions,
+        width_mm,
+        height_mm,
+        has_forced_pixel_format,
+        forced_pixel_format,
+        drmdev,
+        resources,
+        0,
+        desired_videomode
+    );
 }
 
 void kms_window_deinit(struct window *window) {
@@ -543,7 +593,13 @@ static void on_present_frame(void *userdata) {
     }
 
     if (ok != 0) {
-        LOG_ERROR("Could not commit frame request.\n");
+        // The frame did not reach KMS, so release the scheduler slot now.
+        frame_scheduler_on_scanout(frame->scheduler, false, 0);
+
+        if (ok != EBUSY) {
+            LOG_ERROR("Could not commit frame request: %s\n", strerror(ok));
+        }
+
         frame_scheduler_unref(frame->scheduler);
 
         // Analyzer thinks the tracer might already be destroyed by the tracer_unref

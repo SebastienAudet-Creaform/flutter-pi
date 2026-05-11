@@ -1949,6 +1949,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     struct flutterpi *fpi;
     struct flutterpi_cmdline_args cmd_args;
     char **engine_argv, *desired_videomode;
+    struct window **startup_windows;
+    size_t n_startup_windows;
     int ok, engine_argc;
 
     fpi = calloc(1, sizeof *fpi);
@@ -1988,6 +1990,8 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
 #endif
 
     desired_videomode = cmd_args.desired_videomode;
+    startup_windows = NULL;
+    n_startup_windows = 0;
 
     paths = setup_paths(runtime_mode, cmd_args.bundle_path);
     if (paths == NULL) {
@@ -2144,35 +2148,56 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
     init_input(fpi);
 
     {
-        struct window *window;
+        struct drm_connector *connector;
 
-        {
+        startup_windows = calloc(cmd_args.dummy_display ? 1 : drm_resources->n_connectors, sizeof(*startup_windows));
+        if (startup_windows == NULL) {
+            LOG_ERROR("Couldn't allocate startup windows.\n");
+            goto fail_unref_renderer;
+        }
+
+        if (cmd_args.dummy_display) {
             struct frame_scheduler *scheduler = frame_scheduler_new(false, kDoubleBufferedVsync_PresentMode, NULL, NULL);
             if (scheduler == NULL) {
                 LOG_ERROR("Couldn't create frame scheduler.\n");
-                goto fail_unref_renderer;
+                goto fail_unref_startup_windows;
             }
 
-            if (cmd_args.dummy_display) {
-                window = dummy_window_new(
-                    fpi->tracer,
-                    scheduler,
-                    renderer_type,
-                    fpi->gl_renderer,
-                    fpi->vk_renderer,
-                    cmd_args.dummy_display_size,
-                    cmd_args.has_physical_dimensions,
-                    cmd_args.physical_dimensions.x,
-                    cmd_args.physical_dimensions.y,
-                    60.0
-                );
-                if (window == NULL) {
-                    LOG_ERROR("Couldn't create dummy window.\n");
-                    frame_scheduler_unref(scheduler);
-                    goto fail_unref_renderer;
+            startup_windows[0] = dummy_window_new(
+                fpi->tracer,
+                scheduler,
+                renderer_type,
+                fpi->gl_renderer,
+                fpi->vk_renderer,
+                cmd_args.dummy_display_size,
+                cmd_args.has_physical_dimensions,
+                cmd_args.physical_dimensions.x,
+                cmd_args.physical_dimensions.y,
+                60.0
+            );
+            frame_scheduler_unref(scheduler);
+
+            if (startup_windows[0] == NULL) {
+                LOG_ERROR("Couldn't create dummy window.\n");
+                goto fail_unref_startup_windows;
+            }
+
+            n_startup_windows = 1;
+        } else {
+            drm_resources_for_each_connector(drm_resources, connector) {
+                struct frame_scheduler *scheduler;
+
+                if (connector->variable_state.connection_state != DRM_CONNSTATE_CONNECTED) {
+                    continue;
                 }
-            } else {
-                window = kms_window_new(
+
+                scheduler = frame_scheduler_new(false, kDoubleBufferedVsync_PresentMode, NULL, NULL);
+                if (scheduler == NULL) {
+                    LOG_ERROR("Couldn't create frame scheduler.\n");
+                    goto fail_unref_startup_windows;
+                }
+
+                startup_windows[n_startup_windows] = kms_window_new_for_connector(
                     // clang-format off
                     fpi->tracer,
                     scheduler,
@@ -2190,29 +2215,57 @@ struct flutterpi *flutterpi_new_from_args(int argc, char **argv) {
                     cmd_args.has_pixel_format, cmd_args.pixel_format,
                     fpi->drmdev,
                     drm_resources,
+                    connector->id,
                     desired_videomode
                     // clang-format on
                 );
-                if (window == NULL) {
-                    LOG_ERROR("Couldn't create KMS window.\n");
-                    frame_scheduler_unref(scheduler);
-                    goto fail_unref_renderer;
+                frame_scheduler_unref(scheduler);
+
+                if (startup_windows[n_startup_windows] == NULL) {
+                    LOG_ERROR("Couldn't create KMS window for connector %" PRIu32 ".\n", connector->id);
+                    goto fail_unref_startup_windows;
                 }
+
+                n_startup_windows++;
             }
 
-            frame_scheduler_unref(scheduler);
+            if (n_startup_windows == 0) {
+                LOG_ERROR("Couldn't create a KMS window for any connected connector.\n");
+                goto fail_unref_startup_windows;
+            }
         }
 
         fpi->compositor = compositor_new_multiview(fpi->tracer, fpi->raster_evloop, NULL, fpi->drmdev, drm_resources, fpi->user_input);
 
-        compositor_add_view(fpi->compositor, window);
-
-        window_unref(window);
-
         if (fpi->compositor == NULL) {
             LOG_ERROR("Couldn't create compositor.\n");
-            goto fail_unref_tracer;
+            goto fail_unref_startup_windows;
         }
+
+        if (compositor_add_view(fpi->compositor, startup_windows[0]) < 0) {
+            LOG_ERROR("Couldn't add the primary view to the compositor.\n");
+            goto fail_unref_startup_windows;
+        }
+
+        for (size_t i = 1; i < n_startup_windows; i++) {
+            ok = compositor_add_mirror_window(fpi->compositor, startup_windows[i]);
+            if (ok != 0) {
+                LOG_ERROR("Couldn't add mirrored output %zu to the compositor.\n", i);
+                goto fail_unref_startup_windows;
+            }
+        }
+
+        for (size_t i = 0; i < n_startup_windows; i++) {
+            window_unref(startup_windows[i]);
+        }
+        free(startup_windows);
+        startup_windows = NULL;
+        n_startup_windows = 0;
+    }
+
+    if (fpi->compositor == NULL) {
+        LOG_ERROR("Couldn't create compositor.\n");
+        goto fail_unref_renderer;
     }
 
     /// TODO: Do we really need the window after this?
@@ -2322,6 +2375,20 @@ fail_destroy_user_input:
 
     if (fpi->drmdev_evrsc) {
         evsrc_destroy(fpi->drmdev_evrsc);
+    }
+
+fail_unref_startup_windows:
+    if (startup_windows != NULL) {
+        for (size_t i = 0; i < n_startup_windows; i++) {
+            if (startup_windows[i] != NULL) {
+                window_unref(startup_windows[i]);
+            }
+        }
+        free(startup_windows);
+    }
+
+    if (fpi->compositor == NULL) {
+        goto fail_unref_renderer;
     }
 
 fail_unref_compositor:

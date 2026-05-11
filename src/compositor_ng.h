@@ -152,6 +152,14 @@ int compositor_get_next_vblank(struct compositor *compositor, uint64_t *next_vbl
 int64_t compositor_add_view(struct compositor *compositor, struct window *window);
 
 /**
+ * @brief Adds a mirror output window to the compositor.
+ *
+ * Mirror windows reuse the implicit Flutter view composition and present it on
+ * additional outputs without creating extra Flutter views.
+ */
+int compositor_add_mirror_window(struct compositor *compositor, struct window *window);
+
+/**
  * @brief Removes a view from the compositor.
  */
 void compositor_remove_view(struct compositor *compositor, int64_t view_id);
