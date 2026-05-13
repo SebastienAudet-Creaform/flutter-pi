@@ -176,7 +176,8 @@ static bool plane_qualifies(
         } else if (plane->has_hardcoded_rotation && plane->hardcoded_rotation.u32 != rotation.u32) {
             // return false if the plane has a hardcoded rotation and the rotation we want
             // is not the hardcoded one
-            LOG_DRM_PLANE_ALLOCATION_DEBUG("    does not qualify: plane has hardcoded rotation that doesn't match the requested rotation.\n"
+            LOG_DRM_PLANE_ALLOCATION_DEBUG(
+                "    does not qualify: plane has hardcoded rotation that doesn't match the requested rotation.\n"
             );
             return false;
         } else if (rotation.u32 & ~plane->supported_rotations.u32) {
@@ -596,7 +597,7 @@ int kms_req_builder_push_fb_layer(
 
         if (index == 0) {
             if (plane->has_alpha) {
-                drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.alpha, DRM_BLEND_ALPHA_OPAQUE);
+                drmModeAtomicAddProperty(builder->req, plane_id, plane->ids.alpha, plane->max_alpha);
             }
 
             if (plane->has_blend_mode && plane->supported_blend_modes[DRM_BLEND_MODE_NONE]) {
